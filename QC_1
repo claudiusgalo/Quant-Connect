@@ -1,0 +1,178 @@
+from AlgorithmImports import *
+
+class IndexOptionIronCondorAlgorithm(QCAlgorithm):
+    def initialize(self):
+        self.set_start_date(2019, 9, 1)
+        self.set_end_date(2025, 9, 30)
+        self.set_cash(100000)
+        
+        index = self.add_index("SPX", Resolution.MINUTE).symbol
+        option = self.add_index_option(index, "SPXW", Resolution.MINUTE)
+        option.set_filter(lambda x: x.weeklys_only().expiration(0, 14))
+        
+        self.spxw = option.symbol
+        self.index = index
+        
+        # RSI indicator with 14 periods (standard RSI length)
+        self._rsi = self.rsi(index, 14, resolution=Resolution.MINUTE)
+        
+        # Rolling window to track RSI values for statistics
+        self.rsi_window = RollingWindow[float](20)  # Track last 20 minutes
+        
+        # Track entry price and profit target
+        self.entry_price = None
+        self.profit_target = None
+        
+        # Schedule function to run 20 minutes before market close
+        self.schedule.on(
+            self.date_rules.every_day("SPX"),
+            self.time_rules.before_market_close("SPX", 20),
+            self.check_rsi_and_trade
+        )
+        
+    def on_data(self, slice: Slice) -> None:
+        # Update RSI window with current values
+        if self._rsi.is_ready:
+            self.rsi_window.add(self._rsi.current.value)
+        
+        # Check exit conditions if we have a position
+        if self.portfolio.invested:
+            self.check_exit_conditions()
+    
+    def check_exit_conditions(self):
+        """Check if we should exit the trade based on profit and RSI"""
+        
+        # Ensure we have entry price and RSI data
+        if self.entry_price is None or not self.rsi_window.is_ready:
+            return
+        
+        # Calculate current position value
+        current_value = sum(self.portfolio[symbol].holdings_value 
+                          for symbol in self.portfolio.keys() 
+                          if self.portfolio[symbol].invested)
+        
+        # Calculate profit/loss
+        current_profit = current_value - self.entry_price
+        
+        # Check if we've reached 33% of profit target
+        if self.profit_target is not None and current_profit >= 0.33 * self.profit_target:
+            
+            # Calculate RSI statistics
+            rsi_values = [self.rsi_window[i] for i in range(self.rsi_window.count)]
+            mean_rsi = sum(rsi_values) / len(rsi_values)
+            variance = sum((x - mean_rsi) ** 2 for x in rsi_values) / len(rsi_values)
+            std_dev = variance ** 0.5
+            
+            current_rsi = self._rsi.current.value
+            
+            # Check if RSI is more than 1 standard deviation from mean
+            if abs(current_rsi - mean_rsi) > std_dev:
+                self.debug(f"Exit Conditions Met: Profit={current_profit:.2f} (33% target={0.33*self.profit_target:.2f}), RSI={current_rsi:.2f}, Mean={mean_rsi:.2f}, StdDev={std_dev:.2f}")
+                
+                # Close all option positions
+                self.liquidate()
+                
+                # Reset tracking variables
+                self.entry_price = None
+                self.profit_target = None
+    
+    def check_rsi_and_trade(self):
+        """Check RSI statistics and execute trade if conditions are met"""
+        
+        # Don't trade if already invested
+        if self.portfolio.invested:
+            return
+        
+        # Ensure we have enough RSI data
+        if not self.rsi_window.is_ready:
+            return
+        
+        # Calculate mean and standard deviation of RSI
+        rsi_values = [self.rsi_window[i] for i in range(self.rsi_window.count)]
+        mean_rsi = sum(rsi_values) / len(rsi_values)
+        variance = sum((x - mean_rsi) ** 2 for x in rsi_values) / len(rsi_values)
+        std_dev = variance ** 0.5
+        
+        current_rsi = self._rsi.current.value
+        
+        # Check if RSI is within one standard deviation from mean
+        if abs(current_rsi - mean_rsi) > std_dev:
+            return
+        
+        self.debug(f"RSI Condition Met: Current={current_rsi:.2f}, Mean={mean_rsi:.2f}, StdDev={std_dev:.2f}")
+        
+        # Get option chain
+        chain = self.current_slice.option_chains.get(self.spxw)
+        if not chain:
+            return
+        
+        # Get the closest expiry date
+        expiry = min([x.expiry for x in chain])
+        contracts = [x for x in chain if x.expiry == expiry]
+        
+        # Get current underlying price
+        underlying_price = self.securities[self.index].price
+        
+        # Separate calls and puts
+        calls = [x for x in contracts if x.right == OptionRight.CALL]
+        puts = [x for x in contracts if x.right == OptionRight.PUT]
+        
+        if not calls or not puts:
+            return
+        
+        # Find ATM (at-the-money) strikes
+        atm_call = min(calls, key=lambda x: abs(x.strike - underlying_price))
+        atm_put = min(puts, key=lambda x: abs(x.strike - underlying_price))
+        
+        atm_call_strike = atm_call.strike
+        atm_put_strike = atm_put.strike
+        
+        # Find wings 2 strikes wide
+        # For calls: wing is 2 strikes above ATM
+        call_wing = [x for x in calls if x.strike > atm_call_strike]
+        call_wing = sorted(call_wing, key=lambda x: x.strike)
+        
+        # For puts: wing is 2 strikes below ATM
+        put_wing = [x for x in puts if x.strike < atm_put_strike]
+        put_wing = sorted(put_wing, key=lambda x: x.strike, reverse=True)
+        
+        # Need at least 2 strikes for wings
+        if len(call_wing) < 2 or len(put_wing) < 2:
+            return
+        
+        # Select the contracts: buy ATM, sell 2 strikes out
+        buy_call = atm_call
+        sell_call = call_wing[1]  # 2 strikes above
+        buy_put = atm_put
+        sell_put = put_wing[1]  # 2 strikes below
+        
+        # Calculate theoretical max profit (difference between strikes minus premium paid)
+        # For a long iron condor, max profit occurs when underlying is between short strikes
+        strike_width_call = sell_call.strike - buy_call.strike
+        strike_width_put = buy_put.strike - sell_put.strike
+        
+        # Estimate premium cost (negative value since we're buying ATM and selling OTM)
+        premium_paid = (buy_call.bid_price + buy_put.bid_price - 
+                       sell_call.ask_price - sell_put.ask_price)
+        
+        # Max profit is when both spreads reach their max value
+        max_profit = (strike_width_call + strike_width_put - premium_paid) * 100  # x100 for contract multiplier
+        
+        # Store entry information
+        self.entry_price = -(premium_paid * 100)  # Initial cost (negative)
+        self.profit_target = max_profit
+        
+        # Create iron condor legs (buy ATM, sell wings)
+        quantity = -1
+        legs = [
+            Leg.create(buy_call.symbol, quantity),      # Buy ATM call
+            Leg.create(sell_call.symbol, -quantity),    # Sell call wing
+            Leg.create(buy_put.symbol, quantity),       # Buy ATM put
+            Leg.create(sell_put.symbol, -quantity)      # Sell put wing
+        ]
+        
+        self.debug(f"Executing Iron Condor: ATM Call={atm_call_strike}, Call Wing={sell_call.strike}, ATM Put={atm_put_strike}, Put Wing={sell_put.strike}")
+        self.debug(f"Entry Price: {self.entry_price:.2f}, Estimated Max Profit: {max_profit:.2f}")
+        
+        # Execute the combo order
+        self.combo_market_order(legs, 1, asynchronous=True)
